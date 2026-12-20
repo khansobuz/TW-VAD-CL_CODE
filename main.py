@@ -1,11 +1,4 @@
-"""
-COMPLETE SEMANTIC VIDEO ANOMALY DETECTION SYSTEM
-- Loads ONLY from JSON caption folders (train/ and test/)
-- NO TXT files needed!
-- Full SFE + EAS + ACM architecture (aligned with the described method)
-- MIL + Contrastive + Focal + Temporal Consistency losses
-- Frame-level explainability
-"""
+ 
 
 import torch
 import torch.nn as nn
