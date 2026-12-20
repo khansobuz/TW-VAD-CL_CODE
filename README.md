@@ -1,5 +1,5 @@
 
-# 🧠 SEM-VAD-CL: Continual Learning for Weakly Supervised Video Anomaly Detection
+# 🧠 Thinking While Watching: Continual Semantic Reasoning for Weakly Supervised Video Anomaly Detection
 
 This project implements a continual learning framework for Weakly Supervised Video Anomaly Detection (WSVAD). We propose **SEM-VAD-CL**, a novel framework that integrates semantic reasoning, explainability, and continual learning for WSVAD. The framework employs pre-extracted video features combined with a lightweight large language model (LLM) contextualizer to generate semantic textual descriptions of video events, enabling anomaly scoring that is both interpretable and transparent.  
 
