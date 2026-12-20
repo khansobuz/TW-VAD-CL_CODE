@@ -1,5 +1,4 @@
-# FINAL_FULL_WITH_FOLDERS.py
-# RUN THIS → GETS PERFECT train/ and test/ folders
+
 
 import torch
 import cv2
