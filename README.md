@@ -120,7 +120,7 @@ ckpt_auc_0.8589.pth
 
 ## ⚙️ System Requirements
 
-* GPU with 16 GB memory recommended
+* GPU with 24 GB memory recommended
 * Python 3.8+
 * PyTorch 1.9+
 
