@@ -83,7 +83,8 @@ LLaVA1.5_CAPTIONS_PER_VIDEO/
 Ensure `.npy` files for RGB and optical flow are stored under `all_rgbs/` and `all_flows/`.
 
 **Dataset link:**
-[Google Drive Link](https://drive.google.com/file/d/1bOpDDDa0ZTyV0q9-V8HFEXCYPFeHlDcr/view?usp=sharing)
+
+you can use official dataset
 
 ---
 
