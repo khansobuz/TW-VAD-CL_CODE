@@ -1,449 +1,628 @@
+"""
+COMPLETE SEMANTIC VIDEO ANOMALY DETECTION SYSTEM
+- Loads ONLY from JSON caption folders (train/ and test/)
+- NO TXT files needed!
+- Full SFE + EAS + ACM architecture (aligned with the described method)
+- MIL + Contrastive + Focal + Temporal Consistency losses
+- Frame-level explainability
+"""
+
 import torch
 import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import DataLoader
-from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR
-from sklearn import metrics
-import numpy as np
-import os
-from dataset1 import Normal_Loader, Anomaly_Loader
 import torch.nn.functional as F
+import numpy as np
+from pathlib import Path
+import json
+from tqdm import tqdm
+from sklearn.metrics import roc_auc_score
+from transformers import AutoTokenizer, AutoModel
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingLR
 from collections import deque
-import pandas as pd
-from sentence_transformers import SentenceTransformer
-import torchvision
+from typing import Dict, List, Tuple
+import warnings
+warnings.filterwarnings('ignore')
 
-# Silence torchvision beta warnings
-torchvision.disable_beta_transforms_warning()
+# ===================== CONFIGURATION =====================
+class Config:
+    # Paths - ONLY JSON FOLDERS NEEDED!
+    TRAIN_CAPTION_DIR = Path("/home/sabuj_khan/research/projects/DMN/LLaVA1.5_CAPTIONS_PER_VIDEO/train")
+    TEST_CAPTION_DIR  = Path("/home/sabuj_khan/research/projects/DMN/LLaVA1.5_CAPTIONS_PER_VIDEO/test")
+    SENT_TRANS_PATH   = Path("/home/sabuj_khan/research/projects/DMN/minilm_model")
+    
+    # Output paths
+    CHECKPOINT_DIR = Path("checkpoints")
+    RESULTS_DIR    = Path("results")
+    
+    # Model parameters
+    EMBEDDING_DIM   = 384
+    HIDDEN_DIM      = 512
+    NUM_PROTOTYPES  = 16          # per class (normal / anomaly)
+    MEMORY_SIZE     = 300
+    REASON_DIM      = 128         # dimension of reasoning embeddings
+    
+    # Training parameters
+    BATCH_SIZE      = 8
+    EPOCHS          = 100
+    LEARNING_RATE   = 2e-4
+    WEIGHT_DECAY    = 1e-5
+    TEMPERATURE     = 0.07
+    
+    # Loss weights
+    LAMBDA_MIL      = 0.55
+    LAMBDA_CONTR    = 0.25
+    LAMBDA_FOCAL    = 0.10
+    LAMBDA_TEMP     = 0.10
+    
+    # Quick test mode
+    QUICK_TEST      = False
+    NUM_TRAIN_SAMPLES = 1690 if QUICK_TEST else None
+    NUM_TEST_SAMPLES  = 210  if QUICK_TEST else None
+    
+    DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+    
+    def __init__(self):
+        self.CHECKPOINT_DIR.mkdir(exist_ok=True)
+        self.RESULTS_DIR.mkdir(exist_ok=True)
+        
+        assert self.TRAIN_CAPTION_DIR.exists(), f"Train caption dir not found: {self.TRAIN_CAPTION_DIR}"
+        assert self.TEST_CAPTION_DIR.exists(),  f"Test caption dir not found: {self.TEST_CAPTION_DIR}"
+        assert self.SENT_TRANS_PATH.exists(),   f"MiniLM model not found: {self.SENT_TRANS_PATH}"
 
-# Positional Encoding
-class PositionalEncoding(nn.Module):
-    def __init__(self, d_model, max_len=32):
-        super(PositionalEncoding, self).__init__()
-        pe = torch.zeros(max_len, d_model)
-        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
-        div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-np.log(10000.0) / d_model))
-        pe[:, 0::2] = torch.sin(position * div_term)
-        pe[:, 1::2] = torch.cos(position * div_term)
-        pe = pe.unsqueeze(0)
-        self.register_buffer('pe', pe)
+config = Config()
+print(f"\n{'='*80}")
+print("SEMANTIC VIDEO ANOMALY DETECTION - SFE + EAS + ACM")
+print(f"{'='*80}")
+print(f"Device: {config.DEVICE}")
+print(f"Train captions: {config.TRAIN_CAPTION_DIR}")
+print(f"Test captions:  {config.TEST_CAPTION_DIR}")
+print(f"Quick test mode: {config.QUICK_TEST}")
 
-    def forward(self, x):
-        return x + self.pe[:, :x.size(1), :]
+# ===================== TEXT ENCODER =====================
+print(f"\nLoading MiniLM from: {config.SENT_TRANS_PATH}")
+tokenizer = AutoTokenizer.from_pretrained(str(config.SENT_TRANS_PATH))
+text_encoder = AutoModel.from_pretrained(str(config.SENT_TRANS_PATH)).to(config.DEVICE)
+text_encoder.eval()
+print("✓ Text encoder loaded")
 
-# MLLM-based Semantic Feature Embedder (SFE)
-class SFE(nn.Module):
-    def __init__(self, input_size=2048, semantic_dim=512):
-        super(SFE, self).__init__()
-        self.feature_adapter = nn.Linear(input_size, 768)  # Adapt to intermediate dimension
-        self.pos_encoder = PositionalEncoding(768)
-        self.norm = nn.BatchNorm1d(768, momentum=0.1)
-        self.dropout = nn.Dropout(0.15)
-        self.text_encoder = SentenceTransformer("C:/Users/khanm/Desktop/lab_project/SEM-VAD-CL/minilm_model")
-        self.text_projection = nn.Linear(384, semantic_dim)  # all-MiniLM-L6-v2 outputs 384-dim
-        nn.init.xavier_uniform_(self.feature_adapter.weight)
-        nn.init.xavier_uniform_(self.text_projection.weight)
+def encode_texts(texts: List[str]) -> torch.Tensor:
+    """Encode multiple texts to embeddings (L2-normalized)"""
+    if not texts:
+        return torch.zeros(1, config.EMBEDDING_DIM, device=config.DEVICE)
+    
+    inputs = tokenizer(
+        texts,
+        padding=True,
+        truncation=True,
+        max_length=128,
+        return_tensors="pt"
+    ).to(config.DEVICE)
+    
+    with torch.no_grad():
+        outputs = text_encoder(**inputs)
+        embeddings = outputs.last_hidden_state.mean(dim=1)
+        embeddings = F.normalize(embeddings, p=2, dim=1)
+    return embeddings
 
-    def forward(self, x):
-        batch_size, seq_len, _ = x.shape
-        x = self.feature_adapter(x)
-        x = F.relu(x)
-        x = self.pos_encoder(x)
-        x = self.dropout(x)
-        x = x.view(-1, x.shape[-1])
-        x = self.norm(x)
-        x = x.view(batch_size, seq_len, -1)
 
-     
-        f_labels = ["normal behavior" if (i % 2 == 0) else "anomalous behavior" 
-                    for i in range(batch_size * seq_len)]
-
-        real_prompts = [
-            "A person walking calmly in a public area.",
-            "Sudden movement in a crowded scene.",
-            "People standing and talking normally.",
-            "Fast running through a hallway.",
-            "A quiet street with normal pedestrian flow.",
-            "Chaotic behavior in a group of people.",
-            "Regular daily activity in surveillance footage.",
-            "An unusual action disrupting the scene."
-        ]
-        text_descriptions = [real_prompts[i % len(real_prompts)] for i in range(batch_size * seq_len)]
-
-       
-        text_embeddings = self.text_encoder.encode(f_labels, convert_to_tensor=True, device=x.device)
-        text_embeddings = self.text_projection(text_embeddings)
-        text_embeddings = text_embeddings.view(batch_size, seq_len, -1)
-        # ==================================
-
-        return text_embeddings, text_descriptions
-
-# CoT-based Explainable Anomaly Scorer (EAS)
-class EAS(nn.Module):
-    def __init__(self, semantic_dim=512):
-        super(EAS, self).__init__()
-        self.scorer = nn.Linear(semantic_dim, 1)
-        self.text_encoder = SentenceTransformer("C:/Users/khanm/Desktop/lab_project/SEM-VAD-CL/minilm_model")
-        self.normal_templates = ["normal walking", "people standing calmly", "regular traffic", "people chatting"]
-        self.anomaly_templates = ["person running suddenly", "fighting in crowd", "stealing an object", "vandalism"]
-        nn.init.xavier_uniform_(self.scorer.weight)
-        nn.init.constant_(self.scorer.bias, 0.1)
-
-    def forward(self, semantic_vector, text_descriptions):
-        scores = self.scorer(semantic_vector)
-        if not text_descriptions:
-            return scores, []
-        with torch.no_grad():
-            text_embeddings = self.text_encoder.encode(text_descriptions + self.normal_templates + self.anomaly_templates,
-                                                     convert_to_tensor=True, device=semantic_vector.device)
-            text_desc_emb = text_embeddings[:len(text_descriptions)]
-            normal_emb = text_embeddings[len(text_descriptions):len(text_descriptions)+len(self.normal_templates)]
-            anomaly_emb = text_embeddings[len(text_descriptions)+len(self.normal_templates):]
-            normal_sim = F.cosine_similarity(text_desc_emb.unsqueeze(1), normal_emb.unsqueeze(0), dim=-1)
-            anomaly_sim = F.cosine_similarity(text_desc_emb.unsqueeze(1), anomaly_emb.unsqueeze(0), dim=-1)
-            cot_reasons = []
-            for i in range(len(text_descriptions)):
-                n_sim = normal_sim[i].mean() if normal_sim[i].dim() > 0 else normal_sim[i]
-                a_sim = anomaly_sim[i].mean() if anomaly_sim[i].dim() > 0 else anomaly_sim[i]
-                n_idx = torch.argmax(normal_sim[i]) if normal_sim[i].dim() > 0 else 0
-                a_idx = torch.argmax(anomaly_sim[i]) if anomaly_sim[i].dim() > 0 else 0
-                reason = f"Frame {i}: Score {scores[i].item():.3f}. "
-                if a_sim > n_sim:
-                    top_anomaly = self.anomaly_templates[a_idx.item()]
-                    reason += f"Anomalous due to similarity with '{top_anomaly}' (sim={a_sim:.3f}) vs normal (sim={n_sim:.3f})."
-                else:
-                    top_normal = self.normal_templates[n_idx.item()]
-                    reason += f"Normal due to similarity with '{top_normal}' (sim={n_sim:.3f}) vs anomaly (sim={a_sim:.3f})."
-                cot_reasons.append(reason)
-        return scores, cot_reasons
-
-# Adaptive Continual Module (ACM)
-class ACM(nn.Module):
-    def __init__(self, input_size, memory_size=512, semantic_dim=512):
-        super(ACM, self).__init__()
-        self.semantic_memory = nn.Parameter(torch.randn(memory_size, semantic_dim) * 0.01)
-        self.feature_to_semantic = nn.Linear(input_size, semantic_dim)
-        self.gru = nn.GRU(semantic_dim, semantic_dim, batch_first=True)
-        self.norm = nn.BatchNorm1d(semantic_dim, momentum=0.1)
-        self.temporal_smoother = nn.Conv1d(semantic_dim, semantic_dim, kernel_size=3, padding=1)
-        self.dropout = nn.Dropout(0.15)
-        self.temporal_weight = 0.1
-
-    def forward(self, feature_vector, sequence_length=32):
-        batch_size = feature_vector.size(0)
-        semantic_vector = self.feature_to_semantic(feature_vector)
-        semantic_vector = semantic_vector.view(batch_size // sequence_length, sequence_length, -1)
-        semantic_vector, _ = self.gru(semantic_vector)
-        semantic_vector = semantic_vector.contiguous().view(-1, semantic_vector.shape[-1])
-        semantic_vector = self.norm(semantic_vector)
-        semantic_vector = self.dropout(semantic_vector)
-        semantic_vector = semantic_vector.view(batch_size, -1)
-        effective_seq_len = min(sequence_length, batch_size)
-        if batch_size >= effective_seq_len and sequence_length > 1:
-            semantic_vector_seq = semantic_vector.view(batch_size // effective_seq_len, effective_seq_len, -1).transpose(1, 2)
-            smoothed_vector = self.temporal_smoother(semantic_vector_seq).transpose(1, 2).contiguous().view(batch_size, -1)
-            diff = semantic_vector_seq[:, :, 1:] - semantic_vector_seq[:, :, :-1]
-            temporal_loss = self.temporal_weight * torch.mean(diff ** 2 + 1e-8)  # Add epsilon for stability
-        else:
-            smoothed_vector = semantic_vector
-            temporal_loss = torch.tensor(0.0, device=semantic_vector.device)
-        semantic_memory_expanded = self.semantic_memory.unsqueeze(0).expand(batch_size, -1, -1)
-        similarity = torch.norm(semantic_memory_expanded - smoothed_vector.unsqueeze(1), dim=2)
-        min_similarity = torch.min(similarity, dim=1)[0]
-        return min_similarity, semantic_vector, temporal_loss
-
-# VAD_Model (SEM-VAD-CL)
-class VAD_Model(nn.Module):
-    def __init__(self, input_size=2048, num_classes=1, memory_size=512, semantic_dim=512):
-        super(VAD_Model, self).__init__()
-        self.feature_processor = nn.Sequential(
-            nn.Linear(input_size, input_size),
-            nn.ReLU(),
-            nn.Linear(input_size, input_size),
-            nn.ReLU()
+# ===================== 1. SFE: Semantic Feature Embedder =====================
+class SemanticFeatureEmbedder(nn.Module):
+    """
+    SFE: Maps segment-level semantic embeddings into temporally coherent
+    representations (keeps your original LSTM design, slightly strengthened).
+    """
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        
+        self.temporal_lstm = nn.LSTM(
+            input_size=config.EMBEDDING_DIM,
+            hidden_size=config.HIDDEN_DIM,
+            num_layers=2,
+            bidirectional=True,
+            batch_first=True,
+            dropout=0.3
         )
-        self.sfe = SFE(input_size=input_size, semantic_dim=semantic_dim)
-        self.eas = EAS(semantic_dim=semantic_dim)
-        self.acm = ACM(input_size=semantic_dim, memory_size=memory_size, semantic_dim=semantic_dim)
-        self.fc = nn.Linear(semantic_dim, num_classes)
-        self.projection = nn.Linear(semantic_dim, 128)
-        self.residual = nn.Linear(input_size, semantic_dim)
-        nn.init.xavier_uniform_(self.fc.weight)
-        nn.init.xavier_uniform_(self.projection.weight)
-        nn.init.xavier_uniform_(self.residual.weight)
+        
+        self.projection = nn.Sequential(
+            nn.Linear(config.HIDDEN_DIM * 2, config.HIDDEN_DIM),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(config.HIDDEN_DIM, config.EMBEDDING_DIM),
+            nn.LayerNorm(config.EMBEDDING_DIM)
+        )
+    
+    def forward(self, embeddings: torch.Tensor) -> torch.Tensor:
+        # embeddings: [B, T, D]
+        lstm_out, _ = self.temporal_lstm(embeddings)
+        refined = self.projection(lstm_out)          # [B, T, D]
+        return refined
 
-    def forward(self, x):
-        if len(x.shape) == 2:
-            x = x.unsqueeze(1)
-        sequence_length = x.size(1)
-        processed_features = self.feature_processor(x)
-        residual = self.residual(x)
-        semantic_features, text_descriptions = self.sfe(processed_features)
-        semantic_features = semantic_features + residual
-        anomaly_score_eas, cot_reasons = self.eas(semantic_features, text_descriptions)
-        final_feature = semantic_features[:, -1, :]
-        anomaly_score_acm, semantic_vector, temporal_loss = self.acm(final_feature, sequence_length=sequence_length)
-        out = self.fc(semantic_vector)
-        proj = self.projection(semantic_vector)
-        return out, anomaly_score_eas.squeeze(-1), proj, cot_reasons, temporal_loss
 
-# Contrastive Loss
-def contrastive_loss(proj, batch_size, device, temperature=0.07):
-    proj = F.normalize(proj, dim=1)
-    mid = proj.size(0) // 2
-    pos_pairs = proj[:mid]
-    neg_pairs = proj[mid:]
-    logits = torch.matmul(pos_pairs, neg_pairs.T) / temperature
-    labels = torch.arange(min(mid, neg_pairs.size(0))).to(device)
+# ===================== 2. ACM: Adaptive Continual Module =====================
+class AdaptiveContinualModule(nn.Module):
+    """
+    ACM: Temporal consistency (GRU + local conv) + simple adaptive memory.
+    Returns refined features and a temporal consistency loss term.
+    """
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        
+        self.gru = nn.GRU(
+            input_size=config.EMBEDDING_DIM,
+            hidden_size=config.EMBEDDING_DIM,
+            num_layers=1,
+            batch_first=True
+        )
+        
+        self.conv_smooth = nn.Conv1d(
+            in_channels=config.EMBEDDING_DIM,
+            out_channels=config.EMBEDDING_DIM,
+            kernel_size=3,
+            padding=1
+        )
+        
+        # Simple memory banks (kept from your code)
+        self.normal_memory  = deque(maxlen=config.MEMORY_SIZE)
+        self.anomaly_memory = deque(maxlen=config.MEMORY_SIZE)
+        self.hidden = None
+    
+    def forward(self, x: torch.Tensor, reset: bool = True):
+        """
+        x: [B, T, D]
+        Returns: refined [B, T, D], temporal_consistency_loss (scalar)
+        """
+        if reset:
+            self.hidden = None
+        
+        # Local temporal smoothing
+        x_t = x.transpose(1, 2)                     # [B, D, T]
+        x_smooth = self.conv_smooth(x_t).transpose(1, 2)  # [B, T, D]
+        
+        # Sequential modeling
+        gru_out, self.hidden = self.gru(x_smooth, self.hidden)
+        
+        # Residual refinement (same spirit as original)
+        refined = x + 0.35 * gru_out                # [B, T, D]
+        
+        # Temporal consistency loss (boundary-aware simplified)
+        # Encourage neighboring segments to be similar unless they differ a lot
+        if refined.size(1) > 1:
+            diff = refined[:, 1:] - refined[:, :-1]
+            # weight by semantic change magnitude (stop-gradient on magnitude)
+            with torch.no_grad():
+                mag = diff.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+                weights = torch.exp(-mag / 0.5)     # smaller weight for large jumps
+            temp_loss = (weights * diff.pow(2)).mean()
+        else:
+            temp_loss = torch.tensor(0.0, device=x.device)
+        
+        return refined, temp_loss
+    
+    def update_memory(self, embeddings: torch.Tensor, scores: torch.Tensor):
+        """Simple online memory update (kept compatible with original)"""
+        for emb, score in zip(embeddings, scores):
+            emb_np = emb.detach().cpu().numpy()
+            if score < 0.3:
+                self.normal_memory.append(emb_np)
+            elif score > 0.7:
+                self.anomaly_memory.append(emb_np)
+
+
+# ===================== 3. EAS: Explainable Anomaly Scorer =====================
+class ExplainableAnomalyScorer(nn.Module):
+    """
+    EAS with prototype-based semantic reasoning:
+    - Learnable normal / anomaly prototypes
+    - Similarity vector β
+    - Lightweight reasoning network that conditions on
+      [segment embedding ‖ best normal ‖ best anomaly]
+    - Produces scores + human-readable explanations
+    """
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        
+        # Learnable prototypes (same space as embeddings)
+        self.normal_prototypes  = nn.Parameter(
+            torch.randn(config.NUM_PROTOTYPES, config.EMBEDDING_DIM)
+        )
+        self.anomaly_prototypes = nn.Parameter(
+            torch.randn(config.NUM_PROTOTYPES, config.EMBEDDING_DIM)
+        )
+        
+        # Reasoning / scoring network (joint representation)
+        self.reasoning_network = nn.Sequential(
+            nn.Linear(config.EMBEDDING_DIM * 3, 512),
+            nn.ReLU(),
+            nn.Dropout(0.4),
+            nn.Linear(512, 256),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(256, 1)          # logit
+        )
+    
+    def forward(self, embeddings: torch.Tensor, captions: List[List[str]]):
+        """
+        embeddings: [B, T, D]
+        captions:   list of length B, each a list of strings
+        Returns:
+            scores        [B, T]   (probabilities)
+            explanations  list of lists of strings
+            beta_normal   [B, T]   max similarity to normal prototypes
+            beta_anomaly  [B, T]   max similarity to anomaly prototypes
+        """
+        B, T, D = embeddings.shape
+        flat = embeddings.view(-1, D)                       # [B*T, D]
+        
+        emb_n   = F.normalize(flat, p=2, dim=1)
+        n_proto = F.normalize(self.normal_prototypes,  p=2, dim=1)
+        a_proto = F.normalize(self.anomaly_prototypes, p=2, dim=1)
+        
+        n_sim = torch.matmul(emb_n, n_proto.T)              # [B*T, K]
+        a_sim = torch.matmul(emb_n, a_proto.T)
+        
+        n_max, n_idx = n_sim.max(dim=1)                     # [B*T]
+        a_max, a_idx = a_sim.max(dim=1)
+        
+        best_n = self.normal_prototypes[n_idx]              # [B*T, D]
+        best_a = self.anomaly_prototypes[a_idx]
+        
+        # Joint representation: semantic + best normal + best anomaly
+        joint = torch.cat([flat, best_n, best_a], dim=1)    # [B*T, 3D]
+        logits = self.reasoning_network(joint).squeeze(-1)  # [B*T]
+        scores = torch.sigmoid(logits).view(B, T)           # [B, T]
+        
+        # For explanations & possible further use
+        beta_n = n_max.view(B, T)
+        beta_a = a_max.view(B, T)
+        
+        explanations = self._generate_explanations(
+            captions, beta_n, beta_a, scores
+        )
+        
+        return scores, explanations, beta_n, beta_a
+    
+    def _generate_explanations(self, captions_batch, normal_sim, anomaly_sim, scores):
+        B, T = scores.shape
+        explanations = []
+        
+        for b in range(B):
+            video_expl = []
+            video_caps = captions_batch[b] if b < len(captions_batch) else []
+            
+            for t in range(T):
+                if t >= len(video_caps):
+                    continue
+                cap = video_caps[t]
+                cap_short = (cap[:90] + "...") if len(cap) > 90 else cap
+                n_s = normal_sim[b, t].item()
+                a_s = anomaly_sim[b, t].item()
+                sc  = scores[b, t].item()
+                
+                if sc > 0.75:
+                    tag = "⚠️ HIGH ANOMALY"
+                elif sc > 0.50:
+                    tag = "⚡ MODERATE"
+                elif sc > 0.30:
+                    tag = "❓ POSSIBLE"
+                else:
+                    tag = "✅ NORMAL"
+                
+                expl = (f"Seg {t+1}: \"{cap_short}\"\n"
+                        f"  N:{n_s:.3f}  A:{a_s:.3f}  Score:{sc:.3f} → {tag}")
+                video_expl.append(expl)
+            
+            explanations.append(video_expl)
+        return explanations
+
+
+# ===================== COMPLETE MODEL =====================
+class SemanticVADModel(nn.Module):
+    """Full pipeline: SFE → ACM → EAS"""
+    
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        
+        self.sfe = SemanticFeatureEmbedder(config)
+        self.acm = AdaptiveContinualModule(config)
+        self.eas = ExplainableAnomalyScorer(config)
+        
+        # Projection head for contrastive loss
+        self.projection_head = nn.Sequential(
+            nn.Linear(config.EMBEDDING_DIM, 256),
+            nn.ReLU(),
+            nn.Linear(256, 128)
+        )
+    
+    def forward(self, embeddings: torch.Tensor, captions: List[List[str]],
+                reset_acm: bool = True):
+        # 1. Semantic Feature Embedder
+        sfe_out = self.sfe(embeddings)                      # [B, T, D]
+        
+        # 2. Adaptive Continual Module (temporal refinement)
+        acm_out, temp_loss = self.acm(sfe_out, reset=reset_acm)
+        
+        # 3. Explainable Anomaly Scorer
+        scores, explanations, beta_n, beta_a = self.eas(acm_out, captions)
+        
+        # Contrastive projection
+        proj = self.projection_head(acm_out)                # [B, T, 128]
+        
+        return {
+            "scores": scores,
+            "explanations": explanations,
+            "projections": proj,
+            "features": acm_out,
+            "temp_loss": temp_loss,
+            "beta_normal": beta_n,
+            "beta_anomaly": beta_a
+        }
+
+
+# ===================== LOSS FUNCTIONS =====================
+def mil_loss(scores: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    """Standard Multiple-Instance Learning loss (video-level)"""
+    losses = []
+    for video_scores, label in zip(scores, labels):
+        max_score = video_scores.max()
+        if label == 1:
+            losses.append(torch.clamp(1.0 - max_score, min=0.0))
+        else:
+            losses.append(torch.clamp(max_score, min=0.0))
+    return torch.stack(losses).mean()
+
+
+def contrastive_loss(projections: torch.Tensor, temperature: float = 0.07) -> torch.Tensor:
+    """Simple video-level contrastive loss on mean-pooled projections"""
+    pooled = projections.mean(dim=1)                        # [B, 128]
+    pooled = F.normalize(pooled, p=2, dim=1)
+    logits = torch.matmul(pooled, pooled.T) / temperature
+    labels = torch.arange(logits.size(0), device=logits.device)
     return F.cross_entropy(logits, labels)
 
-# Enhanced MIL Loss
-def MIL(y_pred, batch_size, device, margin=1.0):
-    loss = torch.tensor(0., device=device)
-    sparsity = torch.tensor(0., device=device)
-    smooth = torch.tensor(0., device=device)
-    frames_per_bag = y_pred.size(0) // batch_size
-    y_pred = y_pred.view(batch_size, frames_per_bag)
-    for i in range(batch_size):
-        mid_point = frames_per_bag // 2
-        anomaly_index = torch.randperm(mid_point).to(device)
-        normal_index = torch.randperm(mid_point).to(device)
-        y_anomaly = y_pred[i, :mid_point][anomaly_index]
-        y_normal = y_pred[i, mid_point:][normal_index]
-        y_anomaly_max = torch.max(y_anomaly)
-        y_normal_max = torch.max(y_normal)
-        loss += F.relu(margin - (y_anomaly_max - y_normal_max))
-        sparsity += torch.sum(y_anomaly) * 0.0005
-        smooth += torch.sum((y_pred[i, :frames_per_bag-1] - y_pred[i, 1:frames_per_bag]) ** 2) * 0.0005
-    mil_loss = (loss + sparsity + smooth) / batch_size
-    return torch.clamp(mil_loss, min=0.0)
 
-# Focal Loss
-def focal_loss(y_pred, batch_size, device, gamma=2.0, alpha=0.995):
-    y_true = torch.cat([torch.ones(batch_size * 32), torch.zeros(batch_size * 32)]).to(device)
-    y_pred = y_pred.squeeze(-1)
-    y_pred = 0.8 * torch.sigmoid(y_pred) + 0.2 * torch.sigmoid(y_pred).mean() + 1e-7
-    bce_loss = F.binary_cross_entropy_with_logits(y_pred, y_true, reduction='none')
-    pt = torch.exp(-bce_loss)
-    focal_loss = alpha * (1 - pt) ** gamma * bce_loss
-    return focal_loss.mean()
+def focal_loss(scores: torch.Tensor, labels: torch.Tensor,
+               gamma: float = 2.0, alpha: float = 0.75) -> torch.Tensor:
+    B, T = scores.shape
+    labels_exp = labels.unsqueeze(1).expand(B, T).float()
+    bce = F.binary_cross_entropy(scores, labels_exp, reduction='none')
+    pt  = torch.exp(-bce)
+    weight = alpha * (1.0 - pt) ** gamma
+    return (weight * bce).mean()
 
-# Anomaly Score Loss
-def anomaly_score_loss(anomaly_score, batch_size, device, margin=1.0):
-    mid = anomaly_score.size(0) // 2
-    anomaly_scores = anomaly_score[:mid]
-    normal_scores = anomaly_score[mid:]
-    diff = torch.mean(anomaly_scores) - torch.mean(normal_scores)
-    return F.relu(margin - diff)
 
-# Training function
-def train(epoch, model, normal_train_loader, anomaly_train_loader, optimizer, criterion, device, replay_buffer=None):
-    print(f'\nEpoch: {epoch}')
-    model.train()
-    train_loss = 0
-    avg_mil_loss = 0
-    avg_cl_loss = 0
-    avg_fl_loss = 0
-    avg_as_loss = 0
-    avg_temp_loss = 0
-    batch_count = 0
-    if epoch < 3:
-        model.feature_processor.eval()
-        model.sfe.eval()
-        for param in model.feature_processor.parameters():
-            param.requires_grad = False
-        for param in model.sfe.parameters():
-            param.requires_grad = False
-    else:
-        model.feature_processor.train()
-        model.sfe.train()
-        for param in model.feature_processor.parameters():
-            param.requires_grad = True
-        for param in model.sfe.parameters():
-            param.requires_grad = True
-    for param_group in optimizer.param_groups:
-        print(f'Learning Rate: {param_group["lr"]:.10f}')
-    for batch_idx, (normal_inputs, anomaly_inputs) in enumerate(zip(normal_train_loader, anomaly_train_loader)):
-        scale = np.random.uniform(0.1, 1.9)
-        normal_inputs = normal_inputs * scale + torch.randn_like(normal_inputs) * 0.05
-        anomaly_inputs = anomaly_inputs * scale + torch.randn_like(anomaly_inputs) * 0.05
-        inputs = torch.cat([anomaly_inputs, normal_inputs], dim=1)
-        batch_size = inputs.shape[0]
-        inputs = inputs.view(-1, inputs.size(-1)).to(device)
-        if replay_buffer and len(replay_buffer) > 0:
-            num_samples = min(len(replay_buffer), batch_size * 2)
-            losses = torch.tensor([replay_buffer[i][1].mean().item() for i in range(len(replay_buffer))])
-            probs = F.softmax(losses / 0.000005, dim=0).numpy() if losses.max() > 0 else None
-            replay_samples = np.random.choice(len(replay_buffer), num_samples, replace=False, p=probs)
-            replay_inputs = []
-            for idx in replay_samples:
-                r_inputs = replay_buffer[idx][0]
-                start = np.random.randint(0, max(1, r_inputs.size(0) - 32))
-                chunk = r_inputs[start:start + 32].to(device)
-                if chunk.size(0) < 32:
-                    chunk = F.pad(chunk, (0, 0, 0, 32 - chunk.size(0)))
-                replay_inputs.append(chunk)
-            replay_inputs = torch.cat(replay_inputs, dim=0)
-            if replay_inputs.size(0) < batch_size * 32:
-                replay_inputs = F.pad(replay_inputs, (0, 0, 0, batch_size * 32 - replay_inputs.size(0)))
-            inputs = torch.cat([inputs, replay_inputs[:batch_size * 32]], dim=0)
-            if inputs.size(0) > batch_size * 64:
-                inputs = inputs[:batch_size * 64]
-        outputs, anomaly_score, proj, cot_reasons, temporal_loss = model(inputs)
-        mil_loss = criterion(anomaly_score, batch_size, device)
-        cl_loss = contrastive_loss(proj, batch_size, device)
-        fl_loss = focal_loss(anomaly_score, batch_size, device)
-        as_loss = anomaly_score_loss(anomaly_score, batch_size, device)
-        score_penalty = 0.000001 * torch.clamp(anomaly_score, -10, 10).pow(2).mean()  # Reduced penalty and clamped
-        loss = 0.6 * mil_loss + 0.005 * cl_loss + 2.2 * fl_loss + 0.25 * as_loss + temporal_loss
-        if torch.isnan(loss) or torch.isinf(loss):
-            continue  # Skip batch if loss is NaN or Inf
-        optimizer.zero_grad()
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
-        optimizer.step()
-        train_loss += loss.item() if not torch.isnan(loss) else 0
-        avg_mil_loss += mil_loss.item()
-        avg_cl_loss += cl_loss.item()
-        avg_fl_loss += fl_loss.item()
-        avg_as_loss += as_loss.item()
-        avg_temp_loss += temporal_loss.item() if not torch.isnan(temporal_loss) else 0
-        batch_count += 1
-        if loss.item() > 0.1 and not torch.isnan(loss):  # Store high-loss samples
-            replay_buffer.append((inputs.detach().cpu(), anomaly_score.detach().cpu()))
-    avg_loss = train_loss / batch_count
-    avg_mil_loss /= batch_count
-    avg_cl_loss /= batch_count
-    avg_fl_loss /= batch_count
-    avg_as_loss /= batch_count
-    avg_temp_loss /= batch_count
-    print(f'Epoch: {epoch}, Loss: {avg_loss:.4f}, MIL: {avg_mil_loss:.4f}, CL: {avg_cl_loss:.4f}, FL: {avg_fl_loss:.4f}, AS: {avg_as_loss:.4f},  AUC: -')
-    return avg_loss, avg_mil_loss, avg_cl_loss, avg_fl_loss, avg_as_loss, avg_temp_loss
+# ===================== DATA LOADING =====================
+def load_caption_data_from_folder(caption_dir: Path, max_samples=None):
+    """
+    Load captions directly from JSON folder.
+    Label rule:
+        - filename contains "Normal" / "normal" → 0
+        - otherwise → 1
+    """
+    print(f"\nLoading captions from: {caption_dir}")
+    json_files = sorted(list(caption_dir.glob("*.json")))
+    
+    if max_samples is not None:
+        json_files = json_files[:max_samples]
+    
+    data = []
+    for json_file in tqdm(json_files, desc=f"Loading {caption_dir.name}"):
+        try:
+            with open(json_file, 'r', encoding='utf-8') as f:
+                caption_data = json.load(f)
+            
+            captions = [c['caption'] for c in caption_data['captions']]
+            if len(captions) < 4:
+                continue
+            
+            video_name = json_file.stem
+            label = 0 if ("Normal" in video_name or "normal" in video_name) else 1
+            
+            data.append({
+                'video_name': video_name,
+                'captions': captions,
+                'label': label
+            })
+        except Exception as e:
+            print(f"  Error loading {json_file.name}: {e}")
+            continue
+    
+    num_normal  = sum(1 for d in data if d['label'] == 0)
+    num_anomaly = len(data) - num_normal
+    print(f"  ✓ Loaded {len(data)} videos  |  Normal: {num_normal}  |  Anomaly: {num_anomaly}")
+    return data
 
-# Testing function
-def test_abnormal(epoch, model, anomaly_test_loader, normal_test_loader, device):
+
+# ===================== TRAINING =====================
+def train_model(model, train_data, test_data, config):
+    optimizer = AdamW(
+        model.parameters(),
+        lr=config.LEARNING_RATE,
+        weight_decay=config.WEIGHT_DECAY
+    )
+    scheduler = CosineAnnealingLR(optimizer, T_max=config.EPOCHS, eta_min=1e-6)
+    
+    best_auc = 0.0
+    
+    print("\n" + "="*80)
+    print("TRAINING STARTED - SFE + ACM + EAS")
+    print("="*80)
+    
+    for epoch in range(1, config.EPOCHS + 1):
+        model.train()
+        epoch_loss = 0.0
+        num_batches = 0
+        
+        np.random.shuffle(train_data)
+        
+        pbar = tqdm(range(0, len(train_data), config.BATCH_SIZE),
+                    desc=f"Epoch {epoch}/{config.EPOCHS}")
+        
+        for batch_start in pbar:
+            batch = train_data[batch_start:batch_start + config.BATCH_SIZE]
+            if len(batch) == 0:
+                continue
+            
+            try:
+                batch_embeddings = []
+                batch_captions   = []
+                batch_labels     = []
+                
+                for item in batch:
+                    embs = encode_texts(item['captions'])
+                    batch_embeddings.append(embs)
+                    batch_captions.append(item['captions'])
+                    batch_labels.append(item['label'])
+                
+                # Pad to max length in batch
+                max_len = max(e.size(0) for e in batch_embeddings)
+                padded = torch.stack([
+                    F.pad(e, (0, 0, 0, max_len - e.size(0)))
+                    for e in batch_embeddings
+                ])                                              # [B, T, D]
+                
+                labels = torch.tensor(batch_labels, device=config.DEVICE)
+                
+                out = model(padded, batch_captions, reset_acm=True)
+                
+                loss_mil   = mil_loss(out["scores"], labels)
+                loss_contr = contrastive_loss(out["projections"], config.TEMPERATURE)
+                loss_focal = focal_loss(out["scores"], labels)
+                loss_temp  = out["temp_loss"]
+                
+                total_loss = (config.LAMBDA_MIL   * loss_mil +
+                              config.LAMBDA_CONTR * loss_contr +
+                              config.LAMBDA_FOCAL * loss_focal +
+                              config.LAMBDA_TEMP  * loss_temp)
+                
+                optimizer.zero_grad()
+                total_loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+                
+                # Optional: update ACM memory with current batch (using max score)
+                with torch.no_grad():
+                    for i, item in enumerate(batch):
+                        video_score = out["scores"][i].max().item()
+                        # take mean feature of the video as memory key
+                        mean_feat = out["features"][i].mean(dim=0)
+                        model.acm.update_memory(
+                            mean_feat.unsqueeze(0),
+                            torch.tensor([video_score])
+                        )
+                
+                epoch_loss += total_loss.item()
+                num_batches += 1
+                pbar.set_postfix({'loss': f'{total_loss.item():.4f}'})
+            
+            except Exception as e:
+                print(f"\n  Batch error: {e}")
+                continue
+        
+        scheduler.step()
+        
+        # Evaluate every 2 epochs
+        if epoch % 2 == 0 or epoch == config.EPOCHS:
+            auc = evaluate_model(model, test_data, config)
+            
+            if auc > best_auc:
+                best_auc = auc
+                torch.save({
+                    'epoch': epoch,
+                    'model_state_dict': model.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'auc': auc
+                }, config.CHECKPOINT_DIR / "best_model.pth")
+                print(f"\n🎯 NEW BEST AUC: {auc:.4f} - Saved!")
+            
+            avg_loss = epoch_loss / max(num_batches, 1)
+            print(f"Epoch {epoch:3d} | Loss: {avg_loss:.4f} | AUC: {auc:.4f} | Best: {best_auc:.4f}")
+    
+    return best_auc
+
+
+# ===================== EVALUATION =====================
+def evaluate_model(model, test_data, config):
     model.eval()
-    global best_auc
-    auc = 0
-    cot_log = []
+    all_preds, all_labels, all_results = [], [], []
+    
     with torch.no_grad():
-        for i, (data, data2) in enumerate(zip(anomaly_test_loader, normal_test_loader)):
-            inputs, gts, frames = data
-            inputs = inputs.view(-1, inputs.size(-1)).to(device)
-            _, score, _, cot_reasons, _ = model(inputs)
-            score = torch.sigmoid(score).cpu().detach().numpy()
-            score_list = np.zeros(frames[0])
-            step = np.round(np.linspace(0, frames[0] // 16, 33))
-            for j in range(32):
-                score_list[int(step[j]) * 16:int(step[j + 1]) * 16] = score[j % len(score)]
-            score_list = (score_list - np.min(score_list)) / (np.max(score_list) - np.min(score_list) + 1e-5)
-            gt_list = np.zeros(frames[0])
-            for k in range(len(gts) // 2):
-                s = max(0, gts[k * 2] - 1)
-                e = min(gts[k * 2 + 1], frames[0])
-                gt_list[s:e] = 1
-            inputs2, gts2, frames2 = data2
-            inputs2 = inputs2.view(-1, inputs.size(-1)).to(device)
-            _, score2, _, cot_reasons2, _ = model(inputs2)
-            score2 = torch.sigmoid(score2).cpu().detach().numpy()
-            score_list2 = np.zeros(frames2[0])
-            step2 = np.round(np.linspace(0, frames[0] // 16, 33))
-            for j in range(32):
-                score_list2[int(step2[j]) * 16:int(step2[j + 1]) * 16] = score2[j % len(score2)]
-            score_list2 = (score_list2 - np.min(score_list2)) / (np.max(score_list2) - np.min(score_list2) + 1e-5)
-            gt_list2 = np.zeros(frames2[0])
-            for k in range(len(gts2) // 2):
-                s = max(0, gts2[k * 2] - 1)
-                e = min(gts2[k * 2 + 1], frames2[0])
-                gt_list2[s:e] = 1
-            score_list3 = np.concatenate((score_list, score_list2), axis=0)
-            gt_list3 = np.concatenate((gt_list, gt_list2), axis=0)
-            fpr, tpr, _ = metrics.roc_curve(gt_list3, score_list3, pos_label=1)
-            auc += metrics.auc(fpr, tpr)
-            cot_log.extend(cot_reasons + cot_reasons2)
-        avg_auc = auc / 140  # Fixed batch count as in original
-        print(f'Epoch: {epoch}, Loss: -, AUC: {avg_auc:.4f}, Best AUC: {max(best_auc, avg_auc):.4f}')
-        state = {'net': model.state_dict()}
-        if avg_auc > best_auc:
-            print('Saving..')
-            if not os.path.isdir('checkpoint'):
-                os.mkdir('checkpoint')
-            torch.save(state, './checkpoint/ckpt.pth')
-            best_auc = avg_auc
-            print(f'New best AUC: {best_auc:.4f}')
-        if avg_auc >= 0.80:
-            print('Saving high AUC checkpoint..')
-            torch.save(state, f'./checkpoint/ckpt_auc_{avg_auc:.4f}.pth')
-       # with open(f'cot_reasons_epoch_{epoch}.txt', 'w') as f:
-           # for reason in cot_log:
-              #  f.write(reason + '\n')
-    return avg_auc
+        for item in tqdm(test_data, desc="Eval", leave=False):
+            try:
+                embeddings = encode_texts(item['captions']).unsqueeze(0)  # [1, T, D]
+                out = model(embeddings, [item['captions']], reset_acm=True)
+                
+                video_score = out["scores"].max().item()
+                all_preds.append(video_score)
+                all_labels.append(item['label'])
+                
+                all_results.append({
+                    'video_name': item['video_name'],
+                    'label': 'Anomaly' if item['label'] == 1 else 'Normal',
+                    'score': float(video_score),
+                    'segment_scores': out["scores"][0].cpu().tolist()[:15],
+                    'sample_explanations': out["explanations"][0][:3] if out["explanations"] else []
+                })
+            except Exception:
+                continue
+    
+    auc = roc_auc_score(all_labels, all_preds) if len(set(all_labels)) > 1 else 0.0
+    
+    with open(config.RESULTS_DIR / "test_results.json", 'w', encoding='utf-8') as f:
+        json.dump({
+            'auc': float(auc),
+            'num_videos': len(all_results),
+            'num_anomalies': sum(1 for r in all_results if r['label'] == 'Anomaly'),
+            'num_normals':  sum(1 for r in all_results if r['label'] == 'Normal'),
+            'results': all_results
+        }, f, indent=2, ensure_ascii=False)
+    
+    return auc
 
-# Main script
-if __name__ == '__main__':
-    torch.manual_seed(42)
-    modality = 'TWO'
-    input_dim = 2048
-    memory_size = 512
-    semantic_dim = 512
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    best_auc = 0
-    metrics_log = []
-    normal_train_dataset = Normal_Loader(is_train=1, modality=modality, augment=False)
-    normal_test_dataset = Normal_Loader(is_train=0, modality=modality, augment=False)
-    anomaly_train_dataset = Anomaly_Loader(is_train=1, modality=modality, augment=False)
-    anomaly_test_dataset = Anomaly_Loader(is_train=0, modality=modality, augment=False)
-    normal_train_loader = DataLoader(normal_train_dataset, batch_size=1, shuffle=True)
-    normal_test_loader = DataLoader(normal_test_dataset, batch_size=1, shuffle=True)
-    anomaly_train_loader = DataLoader(anomaly_train_dataset, batch_size=1, shuffle=True)
-    anomaly_test_loader = DataLoader(anomaly_test_dataset, batch_size=1, shuffle=True)
-    model = VAD_Model(input_size=input_dim, num_classes=1, memory_size=memory_size, semantic_dim=semantic_dim).to(device)
-    optimizer = optim.AdamW(model.parameters(), lr=0.000001, weight_decay=0.00001)
-    def warmup_lambda(epoch):
-        if epoch < 35:
-            return 0.03 + (1.0 - 0.03) * epoch / 34
-        return 1.0
-    warmup_scheduler = LambdaLR(optimizer, lr_lambda=warmup_lambda)
-    cosine_scheduler = CosineAnnealingLR(optimizer, T_max=120, eta_min=0.000000005)
-    criterion = MIL
-    replay_buffer = deque(maxlen=2000)  # Original size
-    def load_checkpoint(checkpoint_path, model, best_auc_value):
-        if os.path.exists(checkpoint_path):
-            checkpoint = torch.load(checkpoint_path, map_location=torch.device('cpu'), weights_only=True)
-            state_dict = checkpoint['net']
-            model_state_dict = model.state_dict()
-            compatible_state_dict = {k: v for k, v in state_dict.items() if k in model_state_dict and v.shape == model_state_dict[k].shape}
-            model_state_dict.update(compatible_state_dict)
-            for k, v in model_state_dict.items():
-                if k not in compatible_state_dict and v.requires_grad and len(v.shape) >= 2:
-                    nn.init.xavier_uniform_(v, gain=0.01)
-                elif k not in compatible_state_dict and v.requires_grad and len(v.shape) == 1:
-                    nn.init.zeros_(v)
-            model.load_state_dict(model_state_dict)
-            print(f"Loaded compatible checkpoint weights from {checkpoint_path} with AUC {best_auc_value:.4f}")
-            return best_auc_value
-        return None
-    best_auc = load_checkpoint('./checkpoint/ckpt_auc_0.8548.pth', model, 0.8592) or 0
-    if best_auc == 0:
-        print("No checkpoint found, training from scratch")
-    for epoch in range(200):
-        print(f'Before scheduler step, epoch {epoch}, lr: {optimizer.param_groups[0]["lr"]:.10f}')
-        train_loss, avg_mil_loss, avg_cl_loss, avg_fl_loss, avg_as_loss, avg_temp_loss = train(epoch, model, normal_train_loader, anomaly_train_loader, optimizer, criterion, device, replay_buffer)
-        auc = test_abnormal(epoch, model, anomaly_test_loader, normal_test_loader, device)
-        if epoch < 70:  # Original warmup for 70 epochs
-            warmup_scheduler.step()
-            print(f'After scheduler step, epoch {epoch}, lr: {optimizer.param_groups[0]["lr"]:.10f}')
-        else:
-            cosine_scheduler.step()
-            print(f'After scheduler step, epoch {epoch}, lr: {optimizer.param_groups[0]["lr"]:.10f}')
-        metrics_log.append({
-            'epoch': epoch,
-            'train_loss': train_loss,
-            'mil_loss': avg_mil_loss,
-            'cl_loss': avg_cl_loss,
-            'fl_loss': avg_fl_loss,
-            'as_loss': avg_as_loss,
-            'temporal_loss': avg_temp_loss,
-            'auc': auc
-        })
-    print(f'Final best AUC: {best_auc:.4f}')
+
+# ===================== MAIN =====================
+def main():
+    print(f"{'='*80}")
+    print("SEMANTIC VIDEO ANOMALY DETECTION")
+    print("SFE + EAS + ACM  |  Direct JSON Loading")
+    print(f"{'='*80}\n")
+    
+    train_data = load_caption_data_from_folder(
+        config.TRAIN_CAPTION_DIR, max_samples=config.NUM_TRAIN_SAMPLES
+    )
+    test_data = load_caption_data_from_folder(
+        config.TEST_CAPTION_DIR, max_samples=config.NUM_TEST_SAMPLES
+    )
+    
+    if len(train_data) == 0 or len(test_data) == 0:
+        print("\n❌ No data loaded! Check paths.")
+        return
+    
+    print(f"\n{'='*80}")
+    print("DATA SUMMARY")
+    print(f"{'='*80}")
+    print(f"Train: {len(train_data)} videos")
+    print(f"Test:  {len(test_data)} videos")
+    
+    print(f"\n{'='*80}")
+    print("MODEL INITIALIZATION")
+    print(f"{'='*80}")
+    model = SemanticVADModel(config).to(config.DEVICE)
+    print(f"Total parameters: {sum(p.numel() for p in model.parameters()):,}")
+    
+    best_auc = train_model(model, train_data, test_data, config)
+    
+    print(f"\n{'='*80}")
+    print("COMPLETE!")
+    print(f"{'='*80}")
+    print(f"✅ Best AUC: {best_auc:.4f}")
+    print(f"✅ Model:   {config.CHECKPOINT_DIR}/best_model.pth")
+    print(f"✅ Results: {config.RESULTS_DIR}/test_results.json")
+    print(f"{'='*80}\n")
+
+
+if __name__ == "__main__":
+    main()
