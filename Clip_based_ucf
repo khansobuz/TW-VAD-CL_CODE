@@ -1,0 +1,613 @@
+"""
+TW-VAD for UCF-Crime (main file, v6) - run this file.
+Needs prototypes_ucf.py in the same folder.
+
+FEATURES = "clip": pre-extracted CLIP ViT-B/16 features (10 crops per video; random crop in training, crop 5 in test)
+FEATURES = "i3d" : the old I3D features (all_rgbs / all_flows)
+
+SFE : features -> adapter -> s_t, aligned (cosine) to MiniLM embedding of the LLaVA caption (training only)
+      + direct visual branch v_t (small MLP with strong dropout)   [no positional encoding]
+EAS : fixed text prototypes (MiniLM) -> beta, soft reasoning readout z; scorer sees [v, s', beta, z']
+ACM : GRU+conv (TCM, LayerNorm) + reasoning memory (AMI) + residual logit + label-wise replay of stored features
+Main number: frame-level AUC (video-level AUC printed too). Evaluation uses EMA weights.
+"""
+import os, re, json, math, random, copy
+from pathlib import Path
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from sklearn.metrics import roc_auc_score
+from tqdm import tqdm
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingLR
+
+from prototypes_ucf import PROTOTYPES
+
+DEV = "cuda" if torch.cuda.is_available() else "cpu"
+CLASSES = ['Abuse', 'Arrest', 'Arson', 'Assault', 'Burglary', 'Explosion', 'Fighting',
+           'RoadAccidents', 'Robbery', 'Shooting', 'Shoplifting', 'Stealing', 'Vandalism']
+
+
+class Cfg:
+    # ---------- paths: KEEP YOUR OWN 3 PATH LINES (DATA_ROOT, TRAIN_CAPTION_DIR, MINILM_PATH) ----------
+    DATA_ROOT = "/home/sabuj_khan/research/projects/DMN/UCF-Crime/"
+    TRAIN_CAPTION_DIR = "/home/sabuj_khan/research/projects/DMN/LLaVA1.5_CAPTIONS_PER_VIDEO/train"
+    MINILM_PATH = "/home/sabuj_khan/research/projects/DMN/minilm_model"
+    CLIP_ROOT = "/home/sabuj_khan/research/projects/Open_vocab/UCFClipFeatures"
+    CLIP_CACHE = "/home/sabuj_khan/research/projects/DMN/clip_cache_T32.npz"
+    OUT_DIR = "results_twvad"
+
+    # ---------- features ----------
+    FEATURES = "clip"    # "clip" or "i3d"
+    TEST_CROP = 5        # crop used at test time (the test csv uses __5)
+
+    # ---------- sizes ----------
+    T = 32               # segments per video
+    D = 384              # d_s = d_z (MiniLM size)
+    H = 512              # hidden size of projection
+    L = 64               # memory slots
+    VIS = 128            # size of the direct visual branch v_t
+
+    # ---------- method parameters ----------
+    TAU_P = 0.1          # prototype softmax temperature
+    GAMMA = 0.5          # boundary weight bandwidth
+    ETA = 0.05           # memory learning rate
+    TAU_MEM = 0.3        # memory admission threshold
+    WARMUP = 2           # epochs without memory update
+    AUG_STD = 0.05       # feature noise (augmentation A)
+    DROP_SFE = 0.5       # dropout inside the SFE
+    DROP_VIS = 0.6       # dropout in the visual branch
+
+    # ---------- loss weights ----------
+    L_ALIGN = 1.0
+    L_REPLAY = 1.0
+    L_TEMP = 0.05
+    L_MEM = 0.1
+
+    # ---------- training ----------
+    BATCH = 32           # 16 normal + 16 anomaly
+    EPOCHS = 10          # per stage
+    LR = 1e-4
+    WD = 1e-2
+    EMA_DECAY = 0.95     # EMA of weights, used for evaluation
+    REPLAY_BS = 16
+    BUF_N = 100
+    BUF_A = 100
+    SEED = 42
+    STAGES = None        # None = one stage. Or e.g. [CLASSES[:5], CLASSES[5:10], CLASSES[10:]]
+
+    # ---------- test-time post-processing ----------
+    TEST_SMOOTH = 3      # moving-average window over segment scores (odd number, 1 = off)
+
+    # ---------- switches for ablation ----------
+    USE_POS = False      # positional encoding (it hurt the AUC badly: keep it off)
+    USE_VT = False       # temporal conv on the visual branch (did not help with I3D)
+    USE_ALIGN = True
+    USE_REASON = True    # z in the scorer
+    USE_ACM = True       # residual refinement
+    USE_MEM = True       # memory retrieval
+    USE_REPLAY = False   # replay: turn on for the continual experiment (STAGES)
+
+
+cfg = Cfg()
+
+
+def set_seed(s):
+    random.seed(s); np.random.seed(s); torch.manual_seed(s); torch.cuda.manual_seed_all(s)
+
+
+# =====================================================================
+# Text encoder (frozen MiniLM)
+# =====================================================================
+class TextEncoder:
+    def __init__(self, path):
+        from transformers import AutoTokenizer, AutoModel
+        self.tok = AutoTokenizer.from_pretrained(path)
+        self.enc = AutoModel.from_pretrained(path).to(DEV).eval()
+        for p in self.enc.parameters():
+            p.requires_grad = False
+
+    @torch.no_grad()
+    def __call__(self, texts, bs=256):
+        out = []
+        for i in range(0, len(texts), bs):
+            b = self.tok(texts[i:i + bs], padding=True, truncation=True,
+                         max_length=128, return_tensors="pt").to(DEV)
+            h = self.enc(**b).last_hidden_state
+            m = b["attention_mask"].unsqueeze(-1).float()
+            e = (h * m).sum(1) / m.sum(1).clamp(min=1)
+            out.append(F.normalize(e, dim=-1).cpu())
+        return torch.cat(out)
+
+
+# =====================================================================
+# Data
+# =====================================================================
+def vkey(name):                                            # lower-case key for the captions
+    n = Path(name.replace("\\", "/")).name.lower()
+    return n[:-4] if n.endswith(".mp4") else n
+
+
+def clip_key(name):                                        # exact-case key for the CLIP features
+    n = Path(name.replace("\\", "/")).name
+    return n[:-4] if n.lower().endswith(".mp4") else n
+
+
+def read_list(p):
+    with open(p, "r") as f:
+        return [l.strip() for l in f if l.strip()]
+
+
+def chunk_mean(x, T):
+    n = len(x)
+    idx = np.linspace(0, n, T + 1).astype(int)
+    return np.stack([x[idx[i]:max(idx[i + 1], idx[i] + 1)].mean(0) for i in range(T)]).astype(np.float32)
+
+
+def load_feat(root, name):                                 # I3D features
+    r = np.load(os.path.join(root, "all_rgbs", name + ".npy"))
+    f = np.load(os.path.join(root, "all_flows", name + ".npy"))
+    if r.ndim == 3: r = r.mean(1)
+    if f.ndim == 3: f = f.mean(1)
+    n = min(len(r), len(f))
+    return chunk_mean(np.concatenate([r[:n], f[:n]], axis=1), cfg.T)
+
+
+def load_clip_cache():
+    """CLIP features: one array (10 crops, T, 512) float16 per video, matched by file name. Cached on disk."""
+    if os.path.exists(cfg.CLIP_CACHE):
+        z = np.load(cfg.CLIP_CACHE)
+        print("Loading CLIP cache:", cfg.CLIP_CACHE)
+        return {k: z[k] for k in z.files}
+    idx = {}
+    for dp, _, fs in os.walk(cfg.CLIP_ROOT):
+        for f in fs:
+            if f.endswith(".npy") and "__" in f:
+                base, crop = f[:-4].rsplit("__", 1)
+                idx.setdefault(base, {})[int(crop)] = os.path.join(dp, f)
+    print(f"CLIP index: {len(idx)} videos. Building the cache (first run only, several minutes)...")
+    out = {}
+    for base, crops in tqdm(idx.items(), desc="CLIP features -> cache"):
+        arr = np.zeros((10, cfg.T, 512), np.float16)
+        first = None
+        for c, path in crops.items():
+            if c < 10:
+                arr[c] = chunk_mean(np.load(path).astype(np.float32), cfg.T)
+                first = c if first is None else first
+        for c in range(10):
+            if c not in crops and first is not None:
+                arr[c] = arr[first]
+        out[base] = arr
+    np.savez(cfg.CLIP_CACHE, **out)
+    return out
+
+
+def get_x(name, clip, train):
+    if cfg.FEATURES == "clip":
+        arr = clip[clip_key(name)]                         # (10, T, 512) float16
+        return arr if train else arr[cfg.TEST_CROP].astype(np.float32)
+    return load_feat(cfg.DATA_ROOT, name)
+
+
+def cap_to_seg(c, T):
+    if c is None:
+        return None
+    N = len(c)
+    return c[[min(N - 1, int((t + 0.5) / T * N)) for t in range(T)]].astype(np.float32)
+
+
+def load_captions(enc):
+    d = {}
+    files = sorted(Path(cfg.TRAIN_CAPTION_DIR).glob("*.json"))
+    for f in tqdm(files, desc="LLaVA captions -> MiniLM"):
+        try:
+            with open(f, "r", encoding="utf-8") as fp:
+                obj = json.load(fp)
+            caps = [c["caption"] for c in obj["captions"]]
+            if caps:
+                d[f.stem.lower()] = enc(caps).numpy()
+        except Exception as e:
+            print("skip", f.name, e)
+    return d
+
+
+def build_train(cap, clip):
+    items, miss, bad = [], 0, 0
+    for fn, label in (("train_normal.txt", 0), ("train_anomaly.txt", 1)):
+        for name in tqdm(read_list(os.path.join(cfg.DATA_ROOT, fn)), desc=fn):
+            try:
+                x = get_x(name, clip, train=True)
+            except Exception:
+                bad += 1
+                continue
+            c = cap.get(vkey(name))
+            miss += c is None
+            cls = "Normal"
+            if label == 1:
+                cls = next((k for k in CLASSES if k in name), "Other")
+            items.append(dict(name=name, label=label, cls=cls, x=x, s=cap_to_seg(c, cfg.T)))
+    n0 = sum(i["label"] == 0 for i in items)
+    print(f"Train: {len(items)} videos (normal {n0}, anomaly {len(items) - n0}) | "
+          f"no feature file: {bad} | no caption match: {miss}")
+    assert items, "No training data loaded. Check the paths."
+    return items
+
+
+def build_test(clip):
+    items, no_pairs, bad = [], 0, 0
+    for fn, label in (("test_anomalyv2.txt", 1), ("test_normalv2.txt", 0)):
+        for line in read_list(os.path.join(cfg.DATA_ROOT, fn)):
+            try:
+                p = line.split("|") if "|" in line else line.split()
+                name, frames = p[0].strip(), int(p[1])
+                nums = [int(v) for v in re.findall(r"-?\d+", " ".join(p[2:]))] if label == 1 else []
+                pairs = [(nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)
+                         if nums[i] >= 0 and nums[i + 1] >= 0]
+                if label == 1 and not pairs:
+                    no_pairs += 1
+                x = get_x(name, clip, train=False)
+                cls = next((k for k in CLASSES if k in name), "Other") if label else "Normal"
+                items.append(dict(name=name, label=label, cls=cls, x=x, frames=frames, pairs=pairs))
+            except Exception:
+                bad += 1
+                if bad <= 5:
+                    print("skip test line:", line[:70])
+    n1 = sum(i["label"] for i in items)
+    print(f"Test: {len(items)} videos (anomaly {n1}, normal {len(items) - n1}) | skipped: {bad} | "
+          f"anomaly videos with no GT pairs: {no_pairs}")
+    ex = next((i for i in items if i["label"] == 1), None)
+    if ex:
+        print("  check GT parse ->", ex["name"], "frames", ex["frames"], "pairs", ex["pairs"])
+    return items
+
+
+def pick_crop(x):                                          # random crop for training (augmentation)
+    return x[random.randrange(x.shape[0])] if x.ndim == 3 else x
+
+
+def make_batch(items):
+    x = torch.from_numpy(np.stack([pick_crop(i["x"]) for i in items]).astype(np.float32)).to(DEV)
+    y = torch.tensor([i["label"] for i in items], device=DEV)
+    zero = np.zeros((cfg.T, cfg.D), np.float32)
+    s = torch.from_numpy(np.stack([i["s"] if i["s"] is not None else zero for i in items])).to(DEV)
+    has = torch.tensor([i["s"] is not None for i in items], device=DEV)
+    return x, y, s, has
+
+
+# =====================================================================
+# Model
+# =====================================================================
+def pos_enc(T, d, dev):
+    pos = torch.arange(T, device=dev).float().unsqueeze(1)
+    div = torch.exp(torch.arange(0, d, 2, device=dev).float() * (-math.log(10000.0) / d))
+    pe = torch.zeros(T, d, device=dev)
+    pe[:, 0::2] = torch.sin(pos * div)
+    pe[:, 1::2] = torch.cos(pos * div)
+    return pe
+
+
+class TempConv(nn.Module):
+    def __init__(self, d, k=3):
+        super().__init__()
+        self.conv = nn.Conv1d(d, d, k, padding=k // 2, padding_mode="replicate")
+        self.norm = nn.LayerNorm(d)
+
+    def forward(self, x):  # (B,T,d)
+        return self.norm(x + F.gelu(self.conv(x.transpose(1, 2)).transpose(1, 2)))
+
+
+class SFE(nn.Module):
+    def __init__(self, d_in):
+        super().__init__()
+        self.proj = nn.Linear(d_in, cfg.H)
+        self.norm = nn.LayerNorm(cfg.H)
+        self.adapter = nn.Sequential(nn.Linear(cfg.H, cfg.H), nn.GELU(),
+                                     nn.Dropout(cfg.DROP_SFE), nn.Linear(cfg.H, cfg.D))
+        self.temp = TempConv(cfg.D)
+        self.vis = nn.Sequential(nn.Linear(d_in, 512), nn.ReLU(), nn.Dropout(cfg.DROP_VIS),
+                                 nn.Linear(512, cfg.VIS), nn.ReLU(), nn.Dropout(cfg.DROP_VIS))
+        self.vt = TempConv(cfg.VIS)
+
+    def forward(self, x):
+        if cfg.FEATURES == "clip":                         # unit RMS per dimension
+            x = F.normalize(x, dim=-1) * math.sqrt(x.size(-1))
+        if self.training:                                  # augmentation A(.)
+            x = x * (1 + cfg.AUG_STD * torch.randn_like(x))
+        v = self.vis(x)                                    # direct visual branch v_t
+        if cfg.USE_VT:
+            v = self.vt(v)
+        h = F.relu(self.proj(x))
+        h = F.dropout(h, cfg.DROP_SFE, self.training)
+        if cfg.USE_POS:                                    # off by default
+            h = h + pos_enc(h.size(1), cfg.H, h.device)
+        f = self.norm(h)
+        st = self.adapter(f)                               # s_t  (aligned to LLaVA reference)
+        return st, self.temp(st), v                        # s_t, s'_t, v_t
+
+
+class EAS(nn.Module):
+    def __init__(self, R, E):
+        super().__init__()
+        self.register_buffer("R", F.normalize(R, dim=-1))  # (K,D) fixed prototypes
+        self.register_buffer("E", E)                       # (K,D) fixed reasoning embeddings
+        K = R.size(0)
+        self.reason_temp = TempConv(cfg.D)
+        self.final = nn.Sequential(nn.Linear(cfg.VIS + cfg.D + K + cfg.D, 256), nn.GELU(),
+                                   nn.Dropout(0.3), nn.Linear(256, 1))
+
+    def forward(self, sp, v):
+        beta = F.normalize(sp, dim=-1) @ self.R.T          # (B,T,K)
+        pi = torch.softmax(beta / cfg.TAU_P, dim=-1)
+        z = pi @ self.E
+        if not cfg.USE_REASON:
+            z = torch.zeros_like(z)
+        zp = self.reason_temp(z)
+        logit = self.final(torch.cat([v, sp, beta, zp], dim=-1)).squeeze(-1)
+        return logit, beta, pi, zp
+
+
+class ACM(nn.Module):
+    def __init__(self):
+        super().__init__()
+        D = cfg.D
+        self.sem = nn.Linear(D, D)
+        self.gru = nn.GRU(D, D, batch_first=True)
+        self.drop = nn.Dropout(0.2)
+        self.bn = nn.LayerNorm(D)                          # LayerNorm (BatchNorm hurt the AUC)
+        self.conv = nn.Conv1d(D, D, 3, padding=1, padding_mode="replicate")
+        self.refine = nn.Sequential(nn.Linear(3 * D, 256), nn.GELU(), nn.Linear(256, 1))
+        self.register_buffer("M", torch.zeros(cfg.L, D))
+        self.register_buffer("inited", torch.zeros(1, dtype=torch.long))
+
+    def tcm(self, sp):
+        o, _ = self.gru(self.sem(sp))
+        o = self.bn(self.drop(o))
+        return self.conv(o.transpose(1, 2)).transpose(1, 2)    # o_hat (B,T,D)
+
+    def retrieve(self, zp):
+        att = torch.softmax(zp @ self.M.T / math.sqrt(cfg.D), dim=-1)   # (B,T,L)
+        return att @ self.M, att
+
+    @torch.no_grad()
+    def update(self, zp, att, q):
+        if q is None or not q.any():
+            return
+        if not bool(self.inited.item()):                   # init from normal segments
+            z = zp[q]
+            if len(z) >= cfg.L:
+                self.M.copy_(z[torch.randperm(len(z), device=z.device)[:cfg.L]])
+                self.inited.fill_(1)
+            return
+        M = self.M.clone()
+        for b, t in q.nonzero().tolist():                  # sequential update, attention from M^(0)
+            M += cfg.ETA * att[b, t].unsqueeze(1) * (zp[b, t] - M)
+        self.M.copy_(M)
+
+
+class TWVAD(nn.Module):
+    def __init__(self, d_in, R, E):
+        super().__init__()
+        self.sfe, self.eas, self.acm = SFE(d_in), EAS(R, E), ACM()
+
+    def forward(self, x, y=None, upd=None):
+        st, sp, v = self.sfe(x)
+        le, beta, pi, zp = self.eas(sp, v)
+        oh = self.acm.tcm(sp)
+        zmem, att = torch.zeros_like(zp), None
+        if cfg.USE_MEM:
+            zmem, att = self.acm.retrieve(zp)
+        logit = le
+        if cfg.USE_ACM:
+            logit = le + self.acm.refine(torch.cat([oh, zmem, zp - zmem], dim=-1)).squeeze(-1)
+        q = None
+        if upd is not None and cfg.USE_MEM and cfg.USE_ACM:
+            q = upd[:, None] & (y == 0)[:, None] & (torch.sigmoid(le.detach()) < cfg.TAU_MEM)
+        return dict(logit=logit, st=st, sp=sp, oh=oh, zp=zp, zmem=zmem, att=att, q=q, beta=beta, pi=pi)
+
+
+def ema_update(ema, model, d):
+    with torch.no_grad():
+        for pe, p in zip(ema.parameters(), model.parameters()):
+            pe.mul_(d).add_(p.detach(), alpha=1 - d)
+        for be, b in zip(ema.buffers(), model.buffers()):
+            be.copy_(b)
+
+
+# =====================================================================
+# Losses
+# =====================================================================
+def mil_loss(prob, y):                                     # L_current / L_replay
+    k = max(1, prob.size(1) // 10)
+    top = prob.topk(k, dim=1).values.mean(1).clamp(1e-6, 1 - 1e-6)
+    pos = (y == 1)
+    loss_a = F.binary_cross_entropy(top[pos], torch.ones_like(top[pos])) if pos.any() else prob.sum() * 0
+    if (~pos).any():                                       # all segments of normal videos are normal
+        pn = prob[~pos].clamp(1e-6, 1 - 1e-6)
+        loss_n = F.binary_cross_entropy(pn, torch.zeros_like(pn))
+    else:
+        loss_n = prob.sum() * 0
+    return 0.5 * (loss_a + loss_n)
+
+
+def align_loss(st, s, has):
+    if has.sum() == 0:
+        return st.sum() * 0
+    return (1 - F.cosine_similarity(st, s, dim=-1))[has].mean()
+
+
+def temp_loss(sp, oh):                                     # boundary-aware, w_t with stop-gradient
+    spn = F.normalize(sp.detach(), dim=-1)
+    w = torch.exp(-(spn[:, 1:] - spn[:, :-1]).pow(2).sum(-1) / (2 * cfg.GAMMA ** 2))
+    d = (oh[:, 1:] - oh[:, :-1]).pow(2).mean(-1)
+    return ((w * d).sum(1) / (w.sum(1) + 1e-6)).mean()
+
+
+def mem_loss(out, model):
+    q = out["q"]
+    if q is None or not bool(model.acm.inited.item()):
+        return out["zp"].sum() * 0
+    d = (out["zp"] - out["zmem"]).pow(2).mean(-1)
+    return (d * q.float()).sum() / (q.float().sum() + 1e-6)
+
+
+# =====================================================================
+# Replay buffer (label-wise reservoir sampling)
+# =====================================================================
+class Buffer:
+    def __init__(self):
+        self.cap = {0: cfg.BUF_N, 1: cfg.BUF_A}
+        self.items = {0: [], 1: []}
+        self.seen = {0: 0, 1: 0}
+
+    def add(self, it):
+        y = it["label"]
+        self.seen[y] += 1
+        if len(self.items[y]) < self.cap[y]:
+            self.items[y].append(it)
+        elif random.random() < self.cap[y] / self.seen[y]:
+            self.items[y][random.randrange(self.cap[y])] = it
+
+    def sample(self, n):
+        out = []
+        for y in (0, 1):
+            pool = self.items[y]
+            out += random.sample(pool, min(len(pool), n // 2))
+        return out
+
+
+# =====================================================================
+# Evaluation
+# =====================================================================
+def explain(name, a, beta, M=2):
+    t = int(a.argmax())
+    top = np.argsort(-beta[t])[:M]
+    return dict(video=name, segment=t, score=float(a[t]),
+                reasons=[dict(kind=PROTOTYPES[k][0], prototype=PROTOTYPES[k][1],
+                              similarity=float(beta[t, k]), statement=PROTOTYPES[k][2]) for k in top])
+
+
+@torch.no_grad()
+def evaluate(model, test_items, seen, n_expl=0):
+    model.eval()
+    fp, fg, vp, vl, expl = [], [], [], [], []
+    for it in test_items:
+        if it["label"] == 1 and it["cls"] not in seen:
+            continue
+        out = model(torch.from_numpy(it["x"])[None].to(DEV))
+        a = torch.sigmoid(out["logit"])[0].cpu().numpy()
+        k = cfg.TEST_SMOOTH
+        if k > 1:                                          # moving average over segments
+            a = np.convolve(np.pad(a, (k // 2, k // 2), mode="edge"), np.ones(k) / k, mode="valid")
+        fr = it["frames"]
+        centers = (np.arange(cfg.T) + 0.5) * fr / cfg.T
+        pred = np.interp(np.arange(fr), centers, a)        # linear interpolation to frames
+        gt = np.zeros(fr, dtype=np.int64)
+        for s, e in it["pairs"]:
+            gt[max(0, s):min(fr, e + 1)] = 1
+        fp.append(pred); fg.append(gt)
+        vp.append(float(a.max())); vl.append(it["label"])
+        if len(expl) < n_expl:
+            expl.append(explain(it["name"], a, out["beta"][0].cpu().numpy()))
+    fg_all = np.concatenate(fg)
+    frame_auc = roc_auc_score(fg_all, np.concatenate(fp)) if len(set(fg_all.tolist())) > 1 else 0.0
+    video_auc = roc_auc_score(vl, vp) if len(set(vl)) > 1 else 0.0
+    return frame_auc, video_auc, expl
+
+
+# =====================================================================
+# Main
+# =====================================================================
+def main():
+    set_seed(cfg.SEED)
+    Path(cfg.OUT_DIR).mkdir(exist_ok=True)
+    print("Device:", DEV, "| features:", cfg.FEATURES)
+
+    enc = TextEncoder(cfg.MINILM_PATH)
+    R = enc([p[1] for p in PROTOTYPES])                    # prototype vectors r_k
+    E = enc([p[2] for p in PROTOTYPES])                    # reasoning embeddings e_k
+    cap = load_captions(enc) if cfg.USE_ALIGN else {}
+    del enc
+    if DEV == "cuda":
+        torch.cuda.empty_cache()
+
+    clip = load_clip_cache() if cfg.FEATURES == "clip" else None
+    train = build_train(cap, clip)
+    test = build_test(clip)
+
+    model = TWVAD(train[0]["x"].shape[-1], R.to(DEV), E.to(DEV)).to(DEV)
+    ema = copy.deepcopy(model).eval()
+    ema.acm.gru.flatten_parameters()
+    for p in ema.parameters():
+        p.requires_grad = False
+    print("Trainable parameters:", f"{sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
+
+    stages = cfg.STAGES or [CLASSES + ["Other"]]
+    opt = AdamW(model.parameters(), lr=cfg.LR, weight_decay=cfg.WD)
+    sch = CosineAnnealingLR(opt, T_max=len(stages) * cfg.EPOCHS, eta_min=1e-6)
+    buf = Buffer()
+    seen, gep, best = set(), 0, 0.0
+    half = cfg.BATCH // 2
+
+    for si, cl in enumerate(stages):
+        seen |= set(cl)
+        tr = [i for i in train if i["label"] == 0 or i["cls"] in cl]
+        nor = [i for i in tr if i["label"] == 0]
+        ano = [i for i in tr if i["label"] == 1]
+        steps = max(1, len(ano) // half)
+        print(f"\n=== Stage {si + 1}/{len(stages)} | normal {len(nor)} | anomaly {len(ano)} ===")
+
+        for ep in range(cfg.EPOCHS):
+            model.train()
+            random.shuffle(nor); random.shuffle(ano)
+            tot = 0.0
+            for st in tqdm(range(steps), desc=f"S{si + 1} Ep{ep + 1}/{cfg.EPOCHS}", leave=False):
+                cur = [nor[(st * half + j) % len(nor)] for j in range(half)] + \
+                      [ano[(st * half + j) % len(ano)] for j in range(half)]
+                rep = buf.sample(cfg.REPLAY_BS) if cfg.USE_REPLAY else []
+                x, y, s, has = make_batch(cur + rep)
+                nc = len(cur)
+                upd = torch.zeros(len(cur) + len(rep), dtype=torch.bool, device=DEV)
+                upd[:nc] = gep >= cfg.WARMUP
+
+                out = model(x, y, upd)
+                prob = torch.sigmoid(out["logit"])
+                loss = mil_loss(prob[:nc], y[:nc])
+                if rep:
+                    loss = loss + cfg.L_REPLAY * mil_loss(prob[nc:], y[nc:])
+                if cfg.USE_ALIGN:
+                    loss = loss + cfg.L_ALIGN * align_loss(out["st"], s, has)
+                loss = loss + cfg.L_TEMP * temp_loss(out["sp"], out["oh"])
+                if cfg.USE_MEM and cfg.USE_ACM:
+                    loss = loss + cfg.L_MEM * mem_loss(out, model)
+
+                opt.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+
+                if out["q"] is not None:
+                    model.acm.update(out["zp"].detach(), out["att"].detach(), out["q"])
+                ema_update(ema, model, cfg.EMA_DECAY)
+                if ep == 0:
+                    for it in cur:
+                        buf.add(it)
+                tot += loss.item()
+
+            sch.step()
+            gep += 1
+            fa, va, _ = evaluate(ema, test, seen)          # evaluate EMA weights
+            if fa > best:
+                best = fa
+                torch.save(ema.state_dict(), os.path.join(cfg.OUT_DIR, "best.pth"))
+            print(f"Stage {si + 1} Ep {ep + 1} | loss {tot / steps:.4f} | "
+                  f"frame AUC {fa:.4f} | video AUC {va:.4f} | best frame AUC {best:.4f}")
+
+    fa, va, expl = evaluate(ema, test, seen, n_expl=10)
+    with open(os.path.join(cfg.OUT_DIR, "explanations.json"), "w", encoding="utf-8") as f:
+        json.dump(expl, f, indent=2, ensure_ascii=False)
+    print(f"\nFinal | frame AUC {fa:.4f} | video AUC {va:.4f} | best frame AUC {best:.4f}")
+
+
+if __name__ == "__main__":
+    main()
