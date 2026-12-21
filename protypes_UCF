@@ -1,0 +1,41 @@
+"""
+Behavior prototypes for TW-VAD.
+Each item: (kind, description c_k, reasoning statement q_k)
+Generic behavior texts (no dataset class names). Edit freely.
+"""
+
+PROTOTYPES = [
+    ("normal", "people walking calmly along a street",
+     "People move at a steady pace and nothing unusual happens, so this is normal."),
+    ("normal", "a person standing or sitting quietly",
+     "The person stays calm and does not act in a risky way, so this is normal."),
+    ("normal", "cars driving normally on a road",
+     "Vehicles follow the road smoothly without any collision, so this is normal."),
+    ("normal", "customers shopping or talking inside a store",
+     "People behave in the usual way for a shop and nobody is in danger, so this is normal."),
+    ("normal", "a crowd moving in an ordinary way",
+     "The crowd flows in a regular way without panic, so this is normal."),
+    ("normal", "an empty scene with almost no activity",
+     "There is no meaningful activity, so nothing is wrong here."),
+
+    ("anomaly", "people hitting or attacking each other",
+     "People use physical force against each other, which is violent and abnormal."),
+    ("anomaly", "fire or thick smoke spreading in the scene",
+     "Fire or smoke is a danger and is not part of normal activity."),
+    ("anomaly", "a sudden blast or explosion",
+     "A sudden strong blast with debris or flash is a dangerous abnormal event."),
+    ("anomaly", "a person forcing entry or breaking into a building",
+     "Forcing a door or window to enter is an illegal and abnormal action."),
+    ("anomaly", "a person grabbing or taking things that are not theirs",
+     "Taking property by force or by stealth is an abnormal and illegal action."),
+    ("anomaly", "vehicles colliding or crashing on the road",
+     "A collision between vehicles or with people is an abnormal and dangerous event."),
+    ("anomaly", "a person pointing or firing a weapon",
+     "Using or pointing a weapon at others is a dangerous abnormal event."),
+    ("anomaly", "a person damaging or destroying property",
+     "Deliberate damage to objects or buildings is abnormal behavior."),
+    ("anomaly", "people struggling or being restrained by others",
+     "A struggle or forced restraint shows conflict and is not normal behavior."),
+    ("anomaly", "a person threatening or pushing another person",
+     "Threats or pushing show aggression and are abnormal in a public place."),
+]
