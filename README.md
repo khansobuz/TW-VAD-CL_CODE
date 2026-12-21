@@ -93,7 +93,7 @@ you can use official dataset
 ### Main pipeline
 
 ```bash
-python main.py
+python all main.py file, need to change the datasets as well prameter
 ```
 
 ### Supporting scripts / modules
@@ -101,7 +101,7 @@ python main.py
 | Script / Folder                     | Purpose                                                 |
 | ----------------------------------- | ------------------------------------------------------- |
 | datasetPreprocessingMLLM_offline.py | Generate offline MLLM JSON captions from videos         |
-| main.py                             | Train/evaluate SEM-VAD-CL using pretrained I3D features |
+| main.py, twvad_CL                   | Train/evaluate SEM-VAD-CL using pretrained I3D features |
 | MLLM_Captions_SEM_VAD_CL.py         | Run inference directly with offline JSON captions       |
 | ProtoSEM-CL/                        | Prototype-based continual learning module               |
 | Sub_classes/                        | Evaluate fine-grained subclass AUC & performance        |
