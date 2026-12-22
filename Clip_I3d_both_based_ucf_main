@@ -1,17 +1,4 @@
-"""
-TW-VAD for UCF-Crime (main file, v7) - run this file.
-Needs prototypes_ucf.py in the same folder.
-
-FEATURES = "clip": pre-extracted CLIP ViT-B/16 features (10 crops per video; random crop in training, crop 5 in test)
-FEATURES = "i3d" : I3D features (all_rgbs / all_flows)
-FEATURES = "both": CLIP (512) + I3D (2048) concatenated per segment
-
-SFE : features -> adapter -> s_t, aligned (cosine) to MiniLM embedding of the LLaVA caption (training only)
-      + direct visual branch v_t (small MLP with strong dropout)   [no positional encoding]
-EAS : fixed text prototypes (MiniLM) -> beta, soft reasoning readout z; scorer sees [v, s', beta, z']
-ACM : GRU+conv (TCM, LayerNorm) + reasoning memory (AMI) + residual logit + label-wise replay of stored features
-Main number: frame-level AUC (video-level AUC printed too). Evaluation uses EMA weights.
-"""
+ 
 import os, re, json, math, random, copy
 from pathlib import Path
 import numpy as np
