@@ -1,9 +1,10 @@
 """
-TW-VAD for UCF-Crime (main file, v6) - run this file.
+TW-VAD for UCF-Crime (main file, v7) - run this file.
 Needs prototypes_ucf.py in the same folder.
 
 FEATURES = "clip": pre-extracted CLIP ViT-B/16 features (10 crops per video; random crop in training, crop 5 in test)
-FEATURES = "i3d" : the old I3D features (all_rgbs / all_flows)
+FEATURES = "i3d" : I3D features (all_rgbs / all_flows)
+FEATURES = "both": CLIP (512) + I3D (2048) concatenated per segment
 
 SFE : features -> adapter -> s_t, aligned (cosine) to MiniLM embedding of the LLaVA caption (training only)
       + direct visual branch v_t (small MLP with strong dropout)   [no positional encoding]
@@ -39,8 +40,9 @@ class Cfg:
     OUT_DIR = "results_twvad"
 
     # ---------- features ----------
-    FEATURES = "clip"    # "clip" or "i3d"
+    FEATURES = "both"    # "clip", "i3d" or "both"
     TEST_CROP = 5        # crop used at test time (the test csv uses __5)
+    CLIP_DIM = 512
 
     # ---------- sizes ----------
     T = 32               # segments per video
@@ -67,7 +69,7 @@ class Cfg:
 
     # ---------- training ----------
     BATCH = 32           # 16 normal + 16 anomaly
-    EPOCHS = 10          # per stage
+    EPOCHS = 6          # per stage
     LR = 1e-4
     WD = 1e-2
     EMA_DECAY = 0.95     # EMA of weights, used for evaluation
@@ -169,7 +171,7 @@ def load_clip_cache():
     print(f"CLIP index: {len(idx)} videos. Building the cache (first run only, several minutes)...")
     out = {}
     for base, crops in tqdm(idx.items(), desc="CLIP features -> cache"):
-        arr = np.zeros((10, cfg.T, 512), np.float16)
+        arr = np.zeros((10, cfg.T, cfg.CLIP_DIM), np.float16)
         first = None
         for c, path in crops.items():
             if c < 10:
@@ -184,10 +186,13 @@ def load_clip_cache():
 
 
 def get_x(name, clip, train):
-    if cfg.FEATURES == "clip":
-        arr = clip[clip_key(name)]                         # (10, T, 512) float16
-        return arr if train else arr[cfg.TEST_CROP].astype(np.float32)
-    return load_feat(cfg.DATA_ROOT, name)
+    if cfg.FEATURES == "i3d":
+        return load_feat(cfg.DATA_ROOT, name)
+    arr = clip[clip_key(name)]                             # (10, T, 512) float16
+    if cfg.FEATURES == "both":                             # [CLIP 512 | I3D 2048]
+        i3d = load_feat(cfg.DATA_ROOT, name).astype(np.float16)
+        arr = np.concatenate([arr, np.broadcast_to(i3d, (arr.shape[0],) + i3d.shape)], axis=-1)
+    return arr if train else arr[cfg.TEST_CROP].astype(np.float32)
 
 
 def cap_to_seg(c, T):
@@ -310,8 +315,12 @@ class SFE(nn.Module):
         self.vt = TempConv(cfg.VIS)
 
     def forward(self, x):
+        c = cfg.CLIP_DIM
         if cfg.FEATURES == "clip":                         # unit RMS per dimension
             x = F.normalize(x, dim=-1) * math.sqrt(x.size(-1))
+        elif cfg.FEATURES == "both":                       # normalise only the CLIP block
+            xc = F.normalize(x[..., :c], dim=-1) * math.sqrt(c)
+            x = torch.cat([xc, x[..., c:]], dim=-1)
         if self.training:                                  # augmentation A(.)
             x = x * (1 + cfg.AUG_STD * torch.randn_like(x))
         v = self.vis(x)                                    # direct visual branch v_t
@@ -531,7 +540,7 @@ def main():
     if DEV == "cuda":
         torch.cuda.empty_cache()
 
-    clip = load_clip_cache() if cfg.FEATURES == "clip" else None
+    clip = load_clip_cache() if cfg.FEATURES in ("clip", "both") else None
     train = build_train(cap, clip)
     test = build_test(clip)
 
