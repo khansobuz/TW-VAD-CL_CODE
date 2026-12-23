@@ -1,0 +1,179 @@
+# twvad_cl.py  -- continual-learning experiment for TW-VAD on UCF-Crime
+# Run:  python twvad_cl.py
+import copy, json, os, random
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingLR
+from tqdm import tqdm
+
+import twvad_ucf as T
+
+cfg, DEV = T.cfg, T.DEV
+
+# ---------------- settings ----------------
+TASKS_RAW = [
+    ["Abuse", "Arrest", "Arson", "Assault"],                        # Task 1
+    ["Burglary", "Explosion", "Fighting", "Road"],                  # Task 2
+    ["Robbery", "Shooting", "Shoplifting", "Stealing", "Vandalism"] # Task 3
+]
+# which rows to run:  finetune = no replay | replay = TW-VAD | joint = upper bound
+RUNS = ["finetune", "replay", "joint"]
+
+
+def resolve(n):
+    m = [c for c in T.CLASSES if c.lower().startswith(n.lower())]
+    assert m, f"class '{n}' not found in CLASSES: {T.CLASSES}"
+    return m[0]
+
+
+TASKS = [[resolve(n) for n in t] for t in TASKS_RAW]
+
+
+def run(title, stages, replay, data):
+    train, test, R, E = data
+    T.set_seed(cfg.SEED)
+    cfg.USE_REPLAY = replay
+
+    model = T.TWVAD(train[0]["x"].shape[-1], R.to(DEV), E.to(DEV)).to(DEV)
+    ema = copy.deepcopy(model).eval()
+    ema.acm.gru.flatten_parameters()
+    for p in ema.parameters():
+        p.requires_grad = False
+
+    opt = AdamW(model.parameters(), lr=cfg.LR, weight_decay=cfg.WD)
+    sch = CosineAnnealingLR(opt, T_max=len(stages) * cfg.EPOCHS, eta_min=1e-6)
+    buf = T.Buffer()
+    seen, gep = set(), 0
+    half = cfg.BATCH // 2
+    A, cum = {}, []                       # A[(stage, task)] = frame AUC on that task's test
+
+    print(f"\n################ {title} ################")
+    for si, cl in enumerate(stages):
+        seen |= set(cl)
+        tr = [i for i in train if i["label"] == 0 or i["cls"] in cl]
+        nor = [i for i in tr if i["label"] == 0]
+        ano = [i for i in tr if i["label"] == 1]
+        steps = max(1, len(ano) // half)
+        print(f"\n=== Stage {si + 1}/{len(stages)} | normal {len(nor)} | anomaly {len(ano)} ===")
+
+        for ep in range(cfg.EPOCHS):
+            model.train()
+            random.shuffle(nor); random.shuffle(ano)
+            tot = 0.0
+            for st in tqdm(range(steps), desc=f"S{si + 1} Ep{ep + 1}/{cfg.EPOCHS}", leave=False):
+                cur = [nor[(st * half + j) % len(nor)] for j in range(half)] + \
+                      [ano[(st * half + j) % len(ano)] for j in range(half)]
+                rep = buf.sample(cfg.REPLAY_BS) if cfg.USE_REPLAY else []
+                x, y, s, has = T.make_batch(cur + rep)
+                nc = len(cur)
+                upd = torch.zeros(len(cur) + len(rep), dtype=torch.bool, device=DEV)
+                upd[:nc] = gep >= cfg.WARMUP
+
+                out = model(x, y, upd)
+                prob = torch.sigmoid(out["logit"])
+                loss = T.mil_loss(prob[:nc], y[:nc])
+                if rep:
+                    loss = loss + cfg.L_REPLAY * T.mil_loss(prob[nc:], y[nc:])
+                if cfg.USE_ALIGN:
+                    loss = loss + cfg.L_ALIGN * T.align_loss(out["st"], s, has)
+                loss = loss + cfg.L_TEMP * T.temp_loss(out["sp"], out["oh"])
+                if cfg.USE_MEM and cfg.USE_ACM:
+                    loss = loss + cfg.L_MEM * T.mem_loss(out, model)
+
+                opt.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+
+                if out["q"] is not None:
+                    model.acm.update(out["zp"].detach(), out["att"].detach(), out["q"])
+                T.ema_update(ema, model, cfg.EMA_DECAY)
+                if ep == 0:
+                    for it in cur:
+                        buf.add(it)
+                tot += loss.item()
+            sch.step()
+            gep += 1
+            print(f"  Stage {si + 1} Ep {ep + 1} | loss {tot / steps:.4f}")
+
+        # ---- evaluate after this stage (final EMA weights) ----
+        upto = si if len(stages) == len(TASKS) else len(TASKS) - 1
+        for j in range(upto + 1):
+            fa, _, _ = T.evaluate(ema, test, set(TASKS[j]))
+            A[(si, j)] = fa
+        fa_all, va_all, _ = T.evaluate(ema, test, seen)
+        cum.append(fa_all)
+        print(f"  >> after stage {si + 1}: AUC on seen classes {fa_all:.4f} | " +
+              " | ".join(f"T{j + 1} {A[(si, j)]:.4f}" for j in range(upto + 1)))
+    return A, cum
+
+
+def forgetting(A, K):
+    f = []
+    for j in range(K - 1):
+        best = max(A[(i, j)] for i in range(j, K - 1))
+        f.append(best - A[(K - 1, j)])
+    return float(np.mean(f))
+
+
+def main():
+    T.set_seed(cfg.SEED)
+    Path(cfg.OUT_DIR).mkdir(exist_ok=True)
+    cfg.D = 512 if cfg.TEXT == "clip" else 384
+    print("Device:", DEV, "| features:", cfg.FEATURES, "| text:", cfg.TEXT, "| D =", cfg.D)
+    print("Tasks:", TASKS)
+
+    enc = T.ClipTextEncoder(cfg.CLIP_CKPT) if cfg.TEXT == "clip" else T.TextEncoder(cfg.MINILM_PATH)
+    pre = "a surveillance video of " if cfg.TEXT == "clip" else ""
+    R = enc([pre + p[1] for p in T.PROTOTYPES])
+    E = enc([p[2] for p in T.PROTOTYPES])
+    cap = T.load_captions(enc) if cfg.USE_ALIGN else {}
+    del enc
+    if DEV == "cuda":
+        torch.cuda.empty_cache()
+    clip = T.load_clip_cache() if cfg.FEATURES in ("clip", "both") else None
+    train = T.build_train(cap, clip)
+    test = T.build_test(clip)
+    data = (train, test, R, E)
+
+    K = len(TASKS)
+    results = {}
+    if "finetune" in RUNS:
+        results["Fine-tune (no replay)"] = run("Fine-tune (no replay)", TASKS, False, data)
+    if "replay" in RUNS:
+        results["TW-VAD (replay)"] = run("TW-VAD (replay)", TASKS, True, data)
+    if "joint" in RUNS:
+        results["Joint (upper bound)"] = run("Joint (upper bound)", [sum(TASKS, [])], False, data)
+
+    # ---------------- table ----------------
+    print("\n" + "=" * 100)
+    print(f"{'Method':<24}| {'Task 1 (T1/T2/T3)':<22}| {'Task 2 (T2/T3)':<17}| "
+          f"{'Task 3 (T3)':<12}| {'AUC':<7}| Avg Forg.")
+    print("-" * 100)
+    save = {}
+    for name, (A, cum) in results.items():
+        joint = len(cum) == 1
+        if joint:
+            t1 = f"{A[(0, 0)] * 100:.2f}"
+            t2 = f"{A[(0, 1)] * 100:.2f}"
+            t3 = f"{A[(0, 2)] * 100:.2f}"
+            fg = "-"
+        else:
+            t1 = "/".join(f"{A[(i, 0)] * 100:.2f}" for i in range(0, K))
+            t2 = "/".join(f"{A[(i, 1)] * 100:.2f}" for i in range(1, K))
+            t3 = f"{A[(2, 2)] * 100:.2f}"
+            fg = f"{forgetting(A, K) * 100:.2f}"
+        print(f"{name:<24}| {t1:<22}| {t2:<17}| {t3:<12}| {cum[-1] * 100:<7.2f}| {fg}")
+        save[name] = dict(A={f"{i},{j}": v for (i, j), v in A.items()}, cum=cum,
+                          forgetting=None if joint else forgetting(A, K))
+    print("=" * 100)
+    with open(os.path.join(cfg.OUT_DIR, "cl_results.json"), "w") as f:
+        json.dump(save, f, indent=2)
+
+
+if __name__ == "__main__":
+    main()
